@@ -1761,24 +1761,33 @@ impl CredentialResolver for SecretRefResolver {
 /// this for every binding.
 pub fn describe_binding(binding: &CredentialBinding) -> String {
     let hosts = binding.allowed_hosts.join(", ");
+    let paths = if binding.allowed_paths.is_empty() {
+        String::new()
+    } else {
+        format!(" on paths {}", binding.allowed_paths.join(", "))
+    };
     match (binding.environment_variable.is_empty(), &binding.set_header) {
         (true, Some(header)) => format!(
-            "credential '{}': no guest variable; header {header} is set on HTTPS requests to {hosts}",
+            "credential '{}': no guest variable; header {header} is set on HTTPS requests to {hosts}{paths}",
             binding.name
         ),
         _ => format!(
-            "credential '{}': the guest's {} holds a placeholder; the real value goes only to {hosts}",
+            "credential '{}': the guest's {} holds a placeholder; the real value goes only to {hosts}{paths}",
             binding.name, binding.environment_variable
         ),
     }
 }
 
-/// Parse a `--credential NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER]` flag.
+/// Parse a `--credential NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER][:path=GLOB[,GLOB...]]` flag.
 pub fn parse_credential_flag(spec: &str) -> std::result::Result<CredentialBinding, String> {
-    let usage = "expected NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER] \
+    let usage = "expected NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER][:path=GLOB[,GLOB...]] \
         (e.g. notion=NOTION_API_KEY@api.notion.com)";
     let (name, rest) = spec.split_once('=').ok_or(usage)?;
-    let (env_var, hosts) = rest.split_once('@').ok_or(usage)?;
+    let (env_var, modifiers) = rest.split_once('@').ok_or(usage)?;
+    let (hosts, modifier_text) = match modifiers.split_once(":path=") {
+        Some((before_path, paths)) => (before_path, Some(paths)),
+        None => (modifiers, None),
+    };
     let mut parts = hosts.split(':');
     let hosts = parts.next().expect("split always yields a first part");
     let mut body = false;
@@ -1811,11 +1820,14 @@ pub fn parse_credential_flag(spec: &str) -> std::result::Result<CredentialBindin
             }
             modifier => {
                 return Err(format!(
-                    "unknown credential modifier :{modifier}; expected :body or :set-header=HEADER"
+                    "unknown credential modifier :{modifier}; expected :body, :set-header=HEADER or final :path=GLOB[,GLOB...]"
                 ));
             }
         }
     }
+    let allowed_paths: Vec<String> = modifier_text
+        .map(|paths| paths.split(',').map(str::to_string).collect())
+        .unwrap_or_default();
     let allowed_hosts: Vec<String> = hosts
         .split(',')
         .map(|h| h.trim().to_ascii_lowercase())
@@ -1828,6 +1840,7 @@ pub fn parse_credential_flag(spec: &str) -> std::result::Result<CredentialBindin
         name: name.trim().to_string(),
         environment_variable: env_var.trim().to_string(),
         allowed_hosts,
+        allowed_paths,
         injection_location: smolvm_protocol::credentials::InjectionLocation {
             body,
             ..Default::default()
@@ -1876,6 +1889,7 @@ mod tests {
             name: name.into(),
             environment_variable: format!("{}_KEY", name.to_uppercase()),
             allowed_hosts: vec![host.into()],
+            allowed_paths: Vec::new(),
             injection_location: Default::default(),
             methods: smolvm_credentials::policy::DEFAULT_METHODS
                 .iter()
@@ -2575,6 +2589,11 @@ mod tests {
         assert!(b.injection_location.body);
         assert_eq!(b.allowed_hosts, vec!["auth.example.com"]);
         assert_eq!(b.set_header, None);
+        let git = parse_credential_flag(
+            "git=GIT_TOKEN@git.example.com:set-header=authorization:path=/**.git/**",
+        )
+        .unwrap();
+        assert_eq!(git.allowed_paths, vec!["/**.git/**"]);
         assert!(parse_credential_flag("notion=NOTION_API_KEY").is_err());
         assert!(parse_credential_flag("=X@h").is_err());
     }

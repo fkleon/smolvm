@@ -2,9 +2,10 @@
 
 Give a workload a credential it can use but never read. The guest receives an
 opaque placeholder in the environment variable it expects; the host replaces
-the placeholder with the real value only on HTTPS requests to the hosts you
-allow, and only inside a request header. The value never enters the machine,
-its record, or a checkpoint.
+the placeholder with the real value only on HTTPS requests to the hosts, methods,
+and optional paths you allow. Substitution is limited to request headers unless
+form-body injection is enabled. The value never enters the machine, its record,
+or a checkpoint.
 
 ```sh
 NOTION_API_KEY=secret_… smolvm machine create --name notes --image alpine:3.20 \
@@ -33,7 +34,7 @@ placeholder, and the exact hosts it may be sent to. It never carries the value.
 Command line (repeatable, implies `--net`):
 
 ```sh
---credential NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER]
+--credential NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER][:path=GLOB[,GLOB...]]
 ```
 
 Smolfile:
@@ -46,6 +47,7 @@ allow_hosts = ["api.notion.com", "api.github.com"]   # optional
 name = "notion"
 environment_variable = "NOTION_API_KEY"
 allowed_hosts = ["api.notion.com"]
+allowed_paths = ["/v1/**"]       # optional; omitted means all paths
 
 [[network.credentials]]
 name = "github"
@@ -73,7 +75,9 @@ percent-encoded form field. The same placeholder in a header and the form body
 of one request is allowed; two different placeholders are refused.
 
 The CLI accepts `:body` and `:set-header=HEADER` together in either order:
-`:body:set-header=HEADER` or `:set-header=HEADER:body`.
+`:body:set-header=HEADER` or `:set-header=HEADER:body`. Add a final
+`:path=GLOB[,GLOB...]` modifier to restrict paths, for example
+`--credential git=GIT_TOKEN@git.example.com:set-header=authorization:path=/**.git/**`.
 
 API (`POST /api/v1/machines`): the same object under `credentials`, with
 `injection_location: { "header": true, "body": true }` for form-body
@@ -89,13 +93,14 @@ Rules checked at create:
 - When the machine also has `allow_hosts`, every credential host must fall
   under it. Widening the machine's network never widens a credential, and a
   credential never grants reachability the network does not.
+- `allowed_paths` are optional absolute URL path globs. Omit the field, or set it to `[]`, to allow every path as before. `*` matches within one path segment; `**` can also match `/`; other characters are literal. Patterns must be ASCII and cannot include a query, fragment or backslash. For example, `/**.git/**` matches nested Git HTTP endpoints. Matching uses the URL path only, not the query string; patterns are case-sensitive and match the path as parsed for the upstream request. Percent-encode non-ASCII path bytes in patterns.
 - Binding names and environment variables are unique within a machine.
 
 ## Setting a header
 
 A binding with `set_header` sets that request header to the credential's
-value on every request to its hosts with its methods, replacing whatever the
-guest sent. The value is the whole header value, `Bearer …` or `Basic …`
+value on requests matching its hosts, methods, and optional path globs,
+replacing whatever the guest sent. The value is the whole header value, `Bearer …` or `Basic …`
 included. With the CLI form, `ENV_VAR` still receives an unused opaque
 placeholder in the guest; the complete secret value and resolved header remain
 on the host. This is the shape of a firewall that brokers credentials by

@@ -78,8 +78,9 @@
 //! #### `[[network.credentials]]` — Credential substitution
 //!
 //! The workload sees only an opaque placeholder in `environment_variable`. The
-//! host intercepts HTTPS to the binding's `allowed_hosts`, swaps the
-//! placeholder for the real value, and forwards the request; the value is read
+//! host intercepts HTTPS to the binding's `allowed_hosts`, and optional
+//! `allowed_paths` and `methods`, swaps the placeholder for the real value, and
+//! forwards the request; the value is read
 //! from the `[secrets]` reference of the same variable name, or from the host
 //! environment variable of that name (for example under `dotenvx run`). The
 //! credential is never sent to any other host, whatever `allow_hosts` permits.
@@ -89,6 +90,7 @@
 //! | `name` | string | Binding name |
 //! | `environment_variable` | string | Guest variable that receives the placeholder |
 //! | `allowed_hosts` | string[] | Exact hosts the credential may be sent to |
+//! | `allowed_paths` | string[] | Optional URL path globs (`*` within one segment, `**` across segments; omitted means all paths) |
 //! | `methods` | string[] | Optional HTTP method allow-list (default: all) |
 //!
 //! ```toml
@@ -405,7 +407,8 @@ pub struct NetworkConfig {
     pub allow_udp: Vec<String>,
     /// Credential bindings (`[[network.credentials]]`). The guest receives a
     /// placeholder in each `environment_variable`; the host substitutes the
-    /// real value on HTTPS requests to the binding's `allowed_hosts` only.
+    /// real value on HTTPS requests matching the binding's `allowed_hosts`,
+    /// methods and optional `allowed_paths` only.
     #[serde(default)]
     pub credentials: Vec<smolvm_protocol::CredentialBinding>,
     /// PEM files of extra CA roots the machine trusts beside the public ones,

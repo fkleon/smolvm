@@ -472,8 +472,8 @@ its contract. It is not portable across operating systems or architectures.
   Treat such a checkpoint as a secret.
 - **No secrets travel.** Captures refuse machines with secret references, and a
   restore refuses any checkpoint whose manifest has `secret_refs`. Credential
-  bindings travel only as names, hosts and placeholders; values are supplied by
-  the restoring host.
+  bindings travel only as names, hosts, methods, optional path globs and
+  placeholders; values are supplied by the restoring host.
 - **Credential policy is untrusted input.** A restore re-validates
   `network.credential_policy` with the same rules machine creation uses.
 - **Host-bound state is never captured.** A capture refuses machines with host

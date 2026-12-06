@@ -877,15 +877,15 @@ pub struct RunCmd {
     pub host_extra_ca_roots: Option<String>,
 
     /// Bind a credential the workload may use without ever seeing it:
-    /// NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER]. The guest gets a placeholder in ENV_VAR;
+    /// NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER][:path=GLOB[,GLOB...]]. The guest gets a placeholder in ENV_VAR;
     /// the host substitutes the real value (from a `--secret-env`/`--secret-file`
     /// ref of the same name, else the host variable ENV_VAR) only on HTTPS
-    /// requests to the listed hosts. Add :body for OAuth form-body tokens or
+    /// requests matching host, method and optional path rules. Add :body for OAuth form-body tokens or
     /// :set-header=HEADER to set a request header to the complete secret value.
     /// Can be used multiple times; implies --net.
     #[arg(
         long = "credential",
-        value_name = "NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER]",
+        value_name = "NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER][:path=GLOB[,GLOB...]]",
         help_heading = "Network"
     )]
     pub credential: Vec<String>,
@@ -5710,15 +5710,15 @@ pub struct CreateCmd {
     pub host_extra_ca_roots: Option<String>,
 
     /// Bind a credential the workload may use without ever seeing it:
-    /// NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER]. The guest gets a placeholder in ENV_VAR;
+    /// NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER][:path=GLOB[,GLOB...]]. The guest gets a placeholder in ENV_VAR;
     /// the host substitutes the real value (from a `--secret-env`/`--secret-file`
     /// ref of the same name, else the host variable ENV_VAR) only on HTTPS
-    /// requests to the listed hosts. Add :body for OAuth form-body tokens or
+    /// requests matching host, method and optional path rules. Add :body for OAuth form-body tokens or
     /// :set-header=HEADER to set a request header to the complete secret value.
     /// Can be used multiple times; implies --net.
     #[arg(
         long = "credential",
-        value_name = "NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER]"
+        value_name = "NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER][:path=GLOB[,GLOB...]]"
     )]
     pub credential: Vec<String>,
 

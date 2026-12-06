@@ -115,6 +115,11 @@ pub struct CredentialBinding {
     /// whole-label wildcard (`*.example.com`) matching every subdomain but not
     /// `example.com` itself. No scheme, port or IP.
     pub allowed_hosts: Vec<String>,
+    /// URL path globs where the credential may be used. An empty list means
+    /// all paths, preserving the behavior of policies written before this field.
+    /// `*` matches within one path segment; `**` also matches `/`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_paths: Vec<String>,
     /// Where substitution happens.
     #[serde(default)]
     pub injection_location: InjectionLocation,
@@ -123,7 +128,7 @@ pub struct CredentialBinding {
     #[serde(default = "default_methods")]
     pub methods: Vec<String>,
     /// Set this request header to the credential's value on every request to
-    /// an allowed host with an allowed method, replacing whatever the guest
+    /// an allowed host, method and path, replacing whatever the guest
     /// sent. The value is the whole header value (`Bearer …`, `Basic …`). The
     /// guest needs no placeholder and never learns the value — the shape of a
     /// firewall that brokers credentials by domain.
@@ -147,6 +152,16 @@ impl CredentialBinding {
     pub fn allows_method(&self, method: &str) -> bool {
         self.methods.iter().any(|m| m.eq_ignore_ascii_case(method))
     }
+
+    /// Whether this binding permits the origin-form URL path. Query strings
+    /// are not part of the path. An empty list preserves unrestricted paths.
+    pub fn allows_path(&self, path: &str) -> bool {
+        self.allowed_paths.is_empty()
+            || self
+                .allowed_paths
+                .iter()
+                .any(|pattern| path_glob_matches(pattern, path))
+    }
 }
 
 /// Most bindings one policy may declare. A policy can come from a checkpoint
@@ -156,6 +171,10 @@ pub const MAX_CREDENTIALS: usize = 128;
 /// Most `allowed_hosts` patterns across all of a policy's bindings, which
 /// bounds the pairwise `set_header` overlap check to well under a second.
 pub const MAX_CREDENTIAL_HOSTS: usize = 1024;
+/// Maximum number of path globs across one policy.
+pub const MAX_CREDENTIAL_PATHS: usize = 4096;
+/// Maximum pattern length, bounding validation and matching work.
+pub const MAX_CREDENTIAL_PATH_PATTERN_BYTES: usize = 1024;
 
 /// The complete credential section of a machine's network policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +225,16 @@ impl CredentialPolicy {
         if hosts > MAX_CREDENTIAL_HOSTS {
             return refuse(format!(
                 "a policy may list at most {MAX_CREDENTIAL_HOSTS} allowed_hosts across its credentials, not {hosts}"
+            ));
+        }
+        let paths: usize = self
+            .credentials
+            .iter()
+            .map(|binding| binding.allowed_paths.len())
+            .sum();
+        if paths > MAX_CREDENTIAL_PATHS {
+            return refuse(format!(
+                "a policy may list at most {MAX_CREDENTIAL_PATHS} allowed_paths across its credentials, not {paths}"
             ));
         }
         let mut names = BTreeSet::new();
@@ -265,6 +294,13 @@ impl CredentialPolicy {
                     ));
                 }
             }
+            for path in &binding.allowed_paths {
+                if !valid_path_glob(path) {
+                    return refuse(format!(
+                        "credential {name:?} path pattern {path:?} is invalid; use an absolute URL path glob with `*` or `**`"
+                    ));
+                }
+            }
             if binding.methods.is_empty() {
                 return refuse(format!("credential {name:?} allows no HTTP methods"));
             }
@@ -303,15 +339,19 @@ impl CredentialPolicy {
         Ok(())
     }
 
-    /// Bindings that set a header toward `host` for `method`, in declaration
-    /// order.
+    /// Bindings that set a header toward `host` for `method` and `path`, in
+    /// declaration order.
     pub fn header_bindings<'a>(
         &'a self,
         host: &'a str,
         method: &'a str,
+        path: &'a str,
     ) -> impl Iterator<Item = &'a CredentialBinding> + 'a {
         self.credentials.iter().filter(move |b| {
-            b.set_header.is_some() && b.allows_host(host) && b.allows_method(method)
+            b.set_header.is_some()
+                && b.allows_host(host)
+                && b.allows_method(method)
+                && b.allows_path(path)
         })
     }
 
@@ -433,6 +473,110 @@ fn valid_host_pattern(host: &str) -> bool {
     }
 }
 
+/// Path patterns use `*` for characters within one segment and `**` for any
+/// characters, including `/`. Match the raw URI path, without query or fragment.
+fn valid_path_glob(pattern: &str) -> bool {
+    if pattern.is_empty()
+        || pattern.len() > MAX_CREDENTIAL_PATH_PATTERN_BYTES
+        || !pattern.starts_with('/')
+        || !pattern.is_ascii()
+        || pattern.bytes().any(|b| b.is_ascii_control() || matches!(b, b'?' | b'#' | b'\\'))
+    {
+        return false;
+    }
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'*' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'*' {
+                i += 1;
+            }
+            if i - start > 2 {
+                return false;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+enum PathGlobToken {
+    Literal(u8),
+    SegmentStar,
+    RecursiveStar,
+}
+
+fn path_glob_matches(pattern: &str, path: &str) -> bool {
+    const MAX_MATCH_PATH_BYTES: usize = 16 * 1024;
+    if !valid_path_glob(pattern)
+        || path.len() > MAX_MATCH_PATH_BYTES
+        || !path.starts_with('/')
+    {
+        return false;
+    }
+    let bytes = pattern.as_bytes();
+    let mut tokens = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'*' if bytes.get(i + 1) == Some(&b'*') => {
+                tokens.push(PathGlobToken::RecursiveStar);
+                i += 2;
+            }
+            b'*' => {
+                tokens.push(PathGlobToken::SegmentStar);
+                i += 1;
+            }
+            byte => {
+                tokens.push(PathGlobToken::Literal(byte));
+                i += 1;
+            }
+        }
+    }
+
+    // NFA state `i` means the first `i` tokens matched. Epsilon transitions
+    // let either star match zero characters; star states consume characters
+    // without advancing. This is bounded O(pattern * path), without regex
+    // backtracking.
+    let mut states = vec![false; tokens.len() + 1];
+    let mut next = vec![false; tokens.len() + 1];
+    states[0] = true;
+    close_path_glob_states(&tokens, &mut states);
+    for byte in path.bytes() {
+        next.fill(false);
+        for (index, token) in tokens.iter().enumerate() {
+            if !states[index] {
+                continue;
+            }
+            match token {
+                PathGlobToken::Literal(expected) if *expected == byte => next[index + 1] = true,
+                PathGlobToken::SegmentStar if byte != b'/' => next[index] = true,
+                PathGlobToken::RecursiveStar => next[index] = true,
+                _ => {}
+            }
+        }
+        close_path_glob_states(&tokens, &mut next);
+        std::mem::swap(&mut states, &mut next);
+    }
+    states[tokens.len()]
+}
+
+fn close_path_glob_states(tokens: &[PathGlobToken], states: &mut [bool]) {
+    for (index, token) in tokens.iter().enumerate() {
+        if states[index]
+            && matches!(
+                token,
+                PathGlobToken::SegmentStar | PathGlobToken::RecursiveStar
+            )
+        {
+            states[index + 1] = true;
+        }
+    }
+}
+
 fn valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|c| {
@@ -495,6 +639,7 @@ mod tests {
             name: "notion".into(),
             environment_variable: "NOTION_API_KEY".into(),
             allowed_hosts: vec!["api.notion.com".into()],
+            allowed_paths: Vec::new(),
             injection_location: InjectionLocation::default(),
             methods: default_methods(),
             set_header: None,
@@ -688,6 +833,7 @@ mod tests {
             name: name.into(),
             environment_variable: String::new(),
             allowed_hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            allowed_paths: Vec::new(),
             injection_location: InjectionLocation::default(),
             methods: default_methods(),
             set_header: Some(header.into()),
@@ -733,6 +879,43 @@ mod tests {
     }
 
     #[test]
+    fn path_globs_match_segments_and_recursive_wildcards() {
+        assert!(path_glob_matches("/**.git/*", "/org/repo.git/git-upload-pack"));
+        assert!(path_glob_matches("/**.git/**", "/org/repo.git/info/refs"));
+        assert!(!path_glob_matches("/**.git/*", "/org/repo.git/info/refs"));
+        assert!(!path_glob_matches("/api/*/token", "/api/v1/nested/token"));
+        assert!(path_glob_matches("/api/*/token", "/api/v1/token"));
+        assert!(path_glob_matches("/api/**/token", "/api/v1/nested/token"));
+        assert!(!path_glob_matches("/api/**/token", "/api/v1/nested/other"));
+    }
+
+    #[test]
+    fn path_globs_are_validated_and_empty_paths_preserve_legacy_allow_all() {
+        for invalid in ["", "api/*", "/foo?bar", "/foo#bar", "/foo\\bar", "/***"] {
+            assert!(!valid_path_glob(invalid), "{invalid:?} accepted");
+        }
+        let binding = notion();
+        assert!(binding.allows_path("/anything/at/all"));
+        let encoded: CredentialPolicy = serde_json::from_str(
+            r#"{"credentials":[{"name":"notion","environment_variable":"NOTION_API_KEY","allowed_hosts":["api.notion.com"]}]}"#,
+        )
+        .unwrap();
+        assert!(encoded.credentials[0].allowed_paths.is_empty());
+        assert!(encoded.credentials[0].allows_path("/legacy/path"));
+        let mut restricted = notion();
+        restricted.allowed_paths = vec!["/v1/**".into()];
+        assert!(restricted.allows_path("/v1/users"));
+        assert!(!restricted.allows_path("/v2/users"));
+        let policy = CredentialPolicy {
+            credentials: vec![restricted],
+        };
+        policy.validate(None).unwrap();
+        let roundtrip: CredentialPolicy =
+            serde_json::from_str(&serde_json::to_string(&policy).unwrap()).unwrap();
+        assert_eq!(roundtrip, policy);
+    }
+
+    #[test]
     fn wildcards_match_subdomains_only() {
         assert!(host_matches("*.github.com", "codeload.github.com"));
         assert!(host_matches("*.github.com", "a.b.github.com"));
@@ -775,11 +958,11 @@ mod tests {
         assert_eq!(env.len(), 1, "{env:?}");
         assert_eq!(env[0].0, "NOTION_API_KEY");
         let setters: Vec<_> = policy
-            .header_bindings("codeload.github.com", "GET")
+            .header_bindings("codeload.github.com", "GET", "/")
             .map(|b| b.name.as_str())
             .collect();
         assert_eq!(setters, ["git"]);
-        assert_eq!(policy.header_bindings("api.notion.com", "GET").count(), 0);
+        assert_eq!(policy.header_bindings("api.notion.com", "GET", "/").count(), 0);
     }
 
     #[test]

@@ -1089,6 +1089,15 @@ impl State {
             .path_and_query()
             .map(|p| p.as_str().to_string())
             .unwrap_or_else(|| "/".to_string());
+        // Match against the same normalized path URL parsing will send
+        // upstream, so dot segments cannot evade a path restriction.
+        let upstream_url = reqwest::Url::parse(&format!("https://{authority}{target}"))?;
+        let path = upstream_url.path();
+        let mut upstream_target = path.to_string();
+        if let Some(query) = upstream_url.query() {
+            upstream_target.push('?');
+            upstream_target.push_str(query);
+        }
         if target.contains(PLACEHOLDER_PREFIX) {
             return Ok(text(
                 StatusCode::FORBIDDEN,
@@ -1153,6 +1162,12 @@ impl State {
                     "smolvm credentials: this credential is not allowed for this method",
                 ));
             }
+            if !binding.allows_path(path) {
+                return Ok(text(
+                    StatusCode::FORBIDDEN,
+                    "smolvm credentials: this credential is not allowed for this path",
+                ));
+            }
             if substitution.is_some() && !binding.injection_location.header {
                 return Ok(text(
                     StatusCode::FORBIDDEN,
@@ -1187,7 +1202,7 @@ impl State {
                     host,
                     destination,
                     parts.method.as_str(),
-                    &target,
+                    &upstream_target,
                 )
                 .await?
             {
@@ -1230,7 +1245,10 @@ impl State {
 
         // Header-setting bindings: the host supplies the whole value and it
         // replaces whatever the guest sent, placeholder or not.
-        for binding in live.policy.header_bindings(host, parts.method.as_str()) {
+        for binding in live
+            .policy
+            .header_bindings(host, parts.method.as_str(), path)
+        {
             let header_name = binding
                 .set_header
                 .as_deref()
@@ -1242,7 +1260,7 @@ impl State {
                     host,
                     destination,
                     parts.method.as_str(),
-                    &target,
+                    &upstream_target,
                 )
                 .await?
             {
@@ -1283,7 +1301,7 @@ impl State {
 
         let client = self.client_for(host, destination)?;
         let upstream = client
-            .request(parts.method, format!("https://{authority}{target}"))
+            .request(parts.method, upstream_url)
             .headers(headers)
             .body(body)
             .send()
@@ -1296,7 +1314,7 @@ impl State {
         // is checked for it too. Even a host with nothing to scrub yet is checked as its body arrives.
         let epoch = self.secrets_epoch();
         let scrubber = self
-            .scrubber_for(host, destination, method.as_str(), &target, &carried)
+            .scrubber_for(host, destination, method.as_str(), &upstream_target, &carried)
             .await?;
         let has_body = method != Method::HEAD
             && status != StatusCode::NO_CONTENT
@@ -1359,7 +1377,7 @@ impl State {
             };
             // Values bound while the body was collected count too.
             let scrubber = if self.secrets_epoch() != epoch {
-                self.scrubber_for(host, destination, method.as_str(), &target, &carried)
+                self.scrubber_for(host, destination, method.as_str(), &upstream_target, &carried)
                     .await?
             } else {
                 scrubber
@@ -2194,6 +2212,7 @@ mod tests {
                 name: "svc".into(),
                 environment_variable: "SVC_TOKEN".into(),
                 allowed_hosts: vec![CRED_HOST.into()],
+                allowed_paths: Vec::new(),
                 injection_location: InjectionLocation::default(),
                 methods: DEFAULT_METHODS.iter().map(|m| m.to_string()).collect(),
                 set_header: None,
@@ -2338,6 +2357,7 @@ mod tests {
             name: name.into(),
             environment_variable: format!("{}_TOKEN", name.to_ascii_uppercase()),
             allowed_hosts: vec![host.into()],
+            allowed_paths: Vec::new(),
             injection_location: InjectionLocation::default(),
             methods: DEFAULT_METHODS.iter().map(|m| m.to_string()).collect(),
             set_header: None,
@@ -2838,6 +2858,7 @@ mod tests {
                 name: "svc".into(),
                 environment_variable: "SVC_TOKEN".into(),
                 allowed_hosts: vec![CRED_HOST.into()],
+                allowed_paths: Vec::new(),
                 injection_location: InjectionLocation::default(),
                 methods: DEFAULT_METHODS.iter().map(|m| m.to_string()).collect(),
                 set_header: None,
@@ -2931,6 +2952,7 @@ mod tests {
             name: name.into(),
             environment_variable: var.into(),
             allowed_hosts: vec![host.into()],
+            allowed_paths: Vec::new(),
             injection_location: InjectionLocation::default(),
             methods: DEFAULT_METHODS.iter().map(|m| m.to_string()).collect(),
             set_header: None,
@@ -3037,11 +3059,16 @@ mod tests {
 
     /// A wildcard binding that sets `Authorization` on GETs only.
     async fn header_fixture() -> Fixture {
+        header_fixture_with_paths(Vec::new()).await
+    }
+
+    async fn header_fixture_with_paths(allowed_paths: Vec<String>) -> Fixture {
         let policy = CredentialPolicy {
             credentials: vec![CredentialBinding {
                 name: "git".into(),
                 environment_variable: String::new(),
                 allowed_hosts: vec!["*.credential.test".into()],
+                allowed_paths,
                 injection_location: InjectionLocation::default(),
                 methods: vec!["GET".into()],
                 set_header: Some("authorization".into()),
@@ -3098,19 +3125,67 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn header_binding_only_injects_on_matching_glob_paths() {
+        let f = header_fixture_with_paths(vec!["/**.git/**".into()]).await;
+        let allowed = format!(
+            "GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: {CRED_HOST}\r\nConnection: close\r\n\r\n"
+        );
+        let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &allowed)
+            .await
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+        let outside = format!(
+            "GET /public HTTP/1.1\r\nHost: {CRED_HOST}\r\nAuthorization: Bearer guest\r\nConnection: close\r\n\r\n"
+        );
+        let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &outside)
+            .await
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let seen = f.upstream.seen.lock().unwrap().clone();
+        assert_eq!(seen[0].0, "Basic aW5qZWN0ZWQ=");
+        assert_eq!(seen[1].0, "Bearer guest");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_placeholder_is_refused_outside_its_path_globs() {
+        let mut binding = bound("svc", CRED_HOST);
+        binding.allowed_paths = vec!["/api/**".into()];
+        let policy = CredentialPolicy {
+            credentials: vec![binding],
+        };
+        let f = fixture_with_policy(
+            policy,
+            CRED_HOST,
+            StaticResolver::new().with("svc", "real-secret"),
+        )
+        .await;
+        let request = format!(
+            "GET /api/../public HTTP/1.1\r\nHost: {CRED_HOST}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            f.placeholder
+        );
+        let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
+            .await
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        assert!(f.upstream.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unresolvable_header_value_fails_closed() {
         let policy = CredentialPolicy {
             credentials: vec![CredentialBinding {
                 name: "git".into(),
                 environment_variable: String::new(),
                 allowed_hosts: vec![CRED_HOST.into()],
+                allowed_paths: Vec::new(),
                 injection_location: InjectionLocation::default(),
                 methods: DEFAULT_METHODS.iter().map(|m| m.to_string()).collect(),
                 set_header: Some("authorization".into()),
             }],
         };
         let f = fixture_with_policy(policy, CRED_HOST, StaticResolver::new()).await;
-        let request = format!("GET / HTTP/1.1\r\nHost: {CRED_HOST}\r\nConnection: close\r\n\r\n");
+        let request = format!("GET /repo.git/ HTTP/1.1\r\nHost: {CRED_HOST}\r\nConnection: close\r\n\r\n");
         let response = guest_request(&f, f.ca_pem.as_bytes(), CRED_HOST, &request)
             .await
             .unwrap();
@@ -3168,6 +3243,7 @@ mod tests {
                 name: "refresh".into(),
                 environment_variable: "REFRESH_TOKEN".into(),
                 allowed_hosts: vec![CRED_HOST.into()],
+                allowed_paths: Vec::new(),
                 injection_location: InjectionLocation {
                     body: true,
                     ..InjectionLocation::default()
@@ -3231,6 +3307,7 @@ mod tests {
                 name: "refresh".into(),
                 environment_variable: "REFRESH_TOKEN".into(),
                 allowed_hosts: vec![CRED_HOST.into()],
+                allowed_paths: Vec::new(),
                 injection_location: InjectionLocation {
                     body: true,
                     ..InjectionLocation::default()

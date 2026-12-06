@@ -5462,7 +5462,7 @@
             "items": {
               "type": "object"
             },
-            "description": "The machine's bindings after the change: kept ones keep their placeholders, added ones get new ones, and any\nleft out are removed."
+            "description": "The machine's bindings after the change: kept ones keep their placeholders, added ones get new ones, and any\nleft out are removed. A binding's optional `allowed_paths` contains absolute path globs; omit it to allow all paths."
           }
         }
       },
@@ -8341,7 +8341,7 @@
               "object",
               "null"
             ],
-            "description": "Credential bindings substituted by the host: the workload receives a\nplaceholder in each `environment_variable` and the real value is\ninjected only on HTTPS requests to that binding's `allowed_hosts`.\nValues are never part of the request; the host resolves each binding\nfrom its own secret store."
+            "description": "Credential bindings substituted by the host: the workload receives a\nplaceholder in each `environment_variable` and the real value is\ninjected only on HTTPS requests matching that binding's `allowed_hosts`,\nmethods and optional `allowed_paths` globs. Omit `allowed_paths` to allow\nall paths. Values are never part of the request; the host resolves each\nbinding from its own secret store."
           },
           "cuda": {
             "type": [

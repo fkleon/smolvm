@@ -34,7 +34,7 @@ pub struct AddCmd {
     #[arg(short = 'n', long, value_name = "NAME", env = smolvm::data::consts::ENV_SMOLVM_MACHINE_NAME)]
     pub name: Option<String>,
 
-    /// A binding to add, as on `machine create`: NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER]. A binding of
+    /// A binding to add, as on `machine create`: NAME=ENV_VAR@HOST[,HOST...][:body][:set-header=HEADER][:path=GLOB[,GLOB...]]. A binding of
     /// the same name is replaced.
     #[arg(long = "credential", value_name = "SPEC", required = true)]
     pub credentials: Vec<String>,

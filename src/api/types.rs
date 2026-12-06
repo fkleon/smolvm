@@ -207,9 +207,10 @@ pub struct ResourceSpec {
     pub allowed_hosts: Option<Vec<String>>,
     /// Credential bindings substituted by the host: the workload receives a
     /// placeholder in each `environment_variable` and the real value is
-    /// injected only on HTTPS requests to that binding's `allowed_hosts`.
-    /// Values are never part of the request; the host resolves each binding
-    /// from its own secret store.
+    /// injected only on HTTPS requests to that binding's `allowed_hosts`,
+    /// methods, and optional `allowed_paths` globs. Omit `allowed_paths` to
+    /// allow all paths. Values are never part of the request; the host resolves
+    /// each binding from its own secret store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub credentials: Option<smolvm_protocol::CredentialPolicy>,
@@ -2093,7 +2094,8 @@ impl ExternalInterceptorSpec {
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
 pub struct CredentialBindingsRequest {
     /// The machine's bindings after the change: kept ones keep their placeholders, added ones get new ones, and any
-    /// left out are removed.
+    /// left out are removed. A binding's optional `allowed_paths` contains
+    /// absolute path globs; omit it to allow all paths.
     #[schema(value_type = Vec<Object>)]
     pub credentials: Vec<smolvm_protocol::credentials::CredentialBinding>,
 }
